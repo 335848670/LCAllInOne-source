@@ -30,7 +30,7 @@ jobs:
           import struct
           d = open('lc-grid-plugin/LCAllInOne.dylib','rb').read(64)
           magic, cputype = struct.unpack_from('<Ii', d, 0)
-          assert magic == 0xcffaedfe, 'not Mach-O'
+          assert magic == 0xfeedfacf, 'not Mach-O'
           assert cputype == 12, 'not arm64'
           print('Mach-O arm64 OK')
           "
