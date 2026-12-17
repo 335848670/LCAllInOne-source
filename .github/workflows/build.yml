@@ -1,6 +1,6 @@
-name: Build LCAllInOne
+﻿name: Build LCAllInOne
 
-on:
+"on":
   workflow_dispatch:
   push:
     branches: [ main ]
@@ -11,14 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Select Xcode with iOS 16.5+ SDK
+      - name: Show toolchain
         run: |
-          ls /Applications | grep Xcode || true
-          # find an Xcode whose iPhoneOS SDK >= 16.0
-          for x in /Applications/Xcode*.app; do
-            v=$(/usr/bin/xcodebuild -sdk iphoneos -project /dev/null -version -sdk 2>/dev/null | grep SDKVersion | awk '{print $2}') || true
-          done
-          # simply use default selected Xcode; macos-14 image ships Xcode 15.x (iOS 17 SDK, backward compatible deployment target 16.0)
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           xcrun --sdk iphoneos --show-sdk-version
@@ -32,16 +26,14 @@ jobs:
         run: |
           file lc-grid-plugin/LCAllInOne.dylib
           ls -l lc-grid-plugin/LCAllInOne.dylib
-          # sanity: arm64 mach-o dylib
-          python3 - <<'EOF'
+          python3 -c "
           import struct
           d = open('lc-grid-plugin/LCAllInOne.dylib','rb').read(64)
           magic, cputype = struct.unpack_from('<Ii', d, 0)
           assert magic == 0xcffaedfe, 'not Mach-O'
-          assert cputype == 12, 'not arm64 (cputype=%d)' % cputype
-          ncmds = struct.unpack_from('<I', d, 16)[0]
-          print('Mach-O arm64 OK, load commands:', ncmds)
-          EOF
+          assert cputype == 12, 'not arm64'
+          print('Mach-O arm64 OK')
+          "
 
       - uses: actions/upload-artifact@v4
         with:
