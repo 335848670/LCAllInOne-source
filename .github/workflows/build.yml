@@ -31,7 +31,7 @@ jobs:
           d = open('lc-grid-plugin/LCAllInOne.dylib','rb').read(64)
           magic, cputype = struct.unpack_from('<Ii', d, 0)
           assert magic == 0xfeedfacf, 'not Mach-O'
-          assert cputype == 12, 'not arm64'
+          assert cputype == 16777228, 'not arm64 (cputype=%d)' % cputype
           print('Mach-O arm64 OK')
           "
 
