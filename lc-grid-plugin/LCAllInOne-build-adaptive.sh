@@ -73,7 +73,7 @@ echo "--- link"
 OUT_DYLIB=/tmp/LCAllInOne-new.dylib
 "$CLANG" -arch arm64 -isysroot "$SDK" -dynamiclib \
   -install_name '@rpath/LCAllInOne.dylib' \
-  -rpath '@executable_path/../../Tweaks' -rpath '@loader_path' \
+  -rpath '@loader_path' \
   -dead_strip \
   $OBJS "$OBJ/LCSimpleGrid.o" "$OBJ/LCSourcesGrid.o" \
   -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics \
