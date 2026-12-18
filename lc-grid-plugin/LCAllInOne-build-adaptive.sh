@@ -84,7 +84,7 @@ echo "--- compile LCSourcesGrid.c"
 
 echo "--- link"
 OUT_DYLIB=/tmp/LCAllInOne-new.dylib
-"$CLANG" -arch arm64 -isysroot "$SDK" -dynamiclib \
+"$CLANG" -arch arm64 -isysroot "$SDK" -miphoneos-version-min=16.0 -dynamiclib \
   -install_name 'LCAllInOne.dylib' \
   -dead_strip \
   $OBJS "$OBJ/LCSimpleGrid.o" "$OBJ/LCSourcesGrid.o" \
@@ -99,7 +99,25 @@ if command -v llvm-strip >/dev/null 2>&1; then
   llvm-strip "$OUT_DYLIB"
   elif command -v strip >/dev/null 2>&1; then strip -x "$OUT_DYLIB" || echo "strip -x failed; shipping unstripped"; fi
 
+# --- post-link gate: regression guard ---
+python3 - "$OUT_DYLIB" <<PYEOF
+import struct, sys
+d = open(sys.argv[1],"rb").read()
+off = 32; ncmds = struct.unpack_from("<I", d, 16)[0]
+rpath = 0; minos = None; platform = None
+for _ in range(ncmds):
+    cmd, cs = struct.unpack_from("<II", d, off)
+    if cmd in (0x1c, 0x8000001c): rpath += 1
+    if cmd == 0x2a: platform, minos = struct.unpack_from("<II", d, off+8)
+    off += cs
+assert rpath == 0, f"FAIL: {rpath} LC_RPATH entries"
+assert platform == 2, f"FAIL: platform={platform}"
+assert (minos >> 16) <= 16, f"FAIL: minos={minos>>16}"
+print("GATE PASS: platform=iOS minos ok rpath=0")
+PYEOF
+
 DEST="$GRID/LCAllInOne.dylib"
 cp "$OUT_DYLIB" "$DEST"
 ls -l "$DEST"
 echo "=== BUILD OK: $DEST"
+
