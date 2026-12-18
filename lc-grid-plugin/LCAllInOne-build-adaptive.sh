@@ -83,8 +83,9 @@ OUT_DYLIB=/tmp/LCAllInOne-new.dylib
 
 ls -l "$OUT_DYLIB"
 file "$OUT_DYLIB" || true
-# strip can fail on objc indirect symbols with Apple strip; skip (llvm-strip not present on runners)
-if command -v llvm-strip >/dev/null 2>&1; then llvm-strip "$OUT_DYLIB"; fi
+if command -v llvm-strip >/dev/null 2>&1; then
+  llvm-strip "$OUT_DYLIB"
+  elif command -v strip >/dev/null 2>&1; then strip -x "$OUT_DYLIB" || echo "strip -x failed; shipping unstripped"; fi
 
 DEST="$GRID/LCAllInOne.dylib"
 cp "$OUT_DYLIB" "$DEST"
