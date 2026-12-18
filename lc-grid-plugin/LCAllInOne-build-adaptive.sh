@@ -34,16 +34,29 @@ fi
 rm -rf "$OBJ"; mkdir -p "$OBJ"
 
 FILES="
+LCOrbit/Core/LCOrbitAutomaticPiP.m
 LCOrbit/Core/LCOrbitCore.m
-LCOrbit/Core/LCOrbitHost.m
-LCOrbit/Core/LCOrbitGuestUIKitDiagnostics.m
+LCOrbit/Core/LCOrbitEventBus.m
+LCOrbit/Core/LCOrbitGitHub.m
 LCOrbit/Core/LCOrbitGuestService.m
+LCOrbit/Core/LCOrbitGuestUIKitDiagnostics.m
+LCOrbit/Core/LCOrbitHost.m
+LCOrbit/Core/LCOrbitHostSettings.m
+LCOrbit/Core/LCOrbitKeepAlive.m
+LCOrbit/Core/LCOrbitLog.m
+LCOrbit/Core/LCOrbitLogViewer.m
 LCOrbit/Core/LCOrbitMultitask.m
 LCOrbit/Core/LCOrbitMultitaskUI.m
-LCOrbit/Core/LCOrbitTaskSwitcher.m
 LCOrbit/Core/LCOrbitOverlayManager.m
+LCOrbit/Core/LCOrbitPluginUpdater.m
+LCOrbit/Core/LCOrbitSharedTweaksViewController.m
 LCOrbit/Core/LCOrbitStorage.m
-LCOrbit/Core/LCOrbitKeepAlive.m
+LCOrbit/Core/LCOrbitTaskSwitcher.m
+LCOrbit/Core/LCOrbitTweakAudit.m
+LCOrbit/Core/LCOrbitTweakCenter.m
+LCOrbit/Core/LCOrbitTweakCenterViews.m
+LCOrbit/Core/LCOrbitTweakSync.m
+LCOrbit/Core/LCOrbitUpdateRelease.m
 LCFloatingMenu/LCFloatingMenu.m
 "
 

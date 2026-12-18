@@ -4,7 +4,8 @@ FOUNDATION_EXPORT NSString *const LCOrbitGuestErrorDomain;
 typedef NS_ENUM(NSInteger, LCOrbitGuestError) {
     LCOrbitGuestErrorInvalidTarget=1, LCOrbitGuestErrorIneligible,
     LCOrbitGuestErrorMissingAPI, LCOrbitGuestErrorMissingScheme,
-    LCOrbitGuestErrorInvalidURL, LCOrbitGuestErrorRejected
+    LCOrbitGuestErrorInvalidURL, LCOrbitGuestErrorRejected,
+    LCOrbitGuestErrorSideStoreMissing
 };
 @interface LCOrbitGuestService : NSObject
 // Complete installed inventory, including current, JIT, hidden and locked apps.
@@ -15,9 +16,11 @@ typedef NS_ENUM(NSInteger, LCOrbitGuestError) {
 + (NSArray<NSDictionary*> *)launchableApps;
 + (NSArray<NSString*> *)inventoryDiagnostics;
 + (BOOL)isCurrentGuest:(NSDictionary *)app;
++ (BOOL)isBuiltInSideStoreAvailable;
 + (BOOL)isEligibleGuestPath:(NSString *)path uuid:(nullable NSString *)uuid;
 // Prefer the identity-aware entrypoint for UI selections. It re-reads disk state.
 + (BOOL)launchGuest:(NSDictionary *)app error:(NSError * _Nullable * _Nullable)error;
 + (BOOL)launchGuestPath:(NSString *)path uuid:(nullable NSString *)uuid error:(NSError * _Nullable * _Nullable)error;
++ (BOOL)launchBuiltInSideStoreWithError:(NSError * _Nullable * _Nullable)error;
 @end
 NS_ASSUME_NONNULL_END

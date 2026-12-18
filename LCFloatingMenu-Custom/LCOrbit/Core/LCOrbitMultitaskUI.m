@@ -1,5 +1,6 @@
 #import "LCOrbitMultitask.h"
 #import "LCOrbitHost.h"
+#import "LCOrbitLog.h"
 #import "LCOrbitGuestUIKitDiagnostics.h"
 #import "LCOrbitStorage.h"
 #import "LCOrbitTaskSwitcher.h"
@@ -23,6 +24,38 @@ BOOL OrbitMethodMatches(Class cls, NSString *name, const char *result, NSArray<N
         if(!matches) return NO;
     }
     return YES;
+}
+NSDictionary *OrbitMethodFailure(Class cls, NSString *className, NSString *name,
+                                 const char *result, NSArray<NSString *> *arguments,
+                                 NSArray<NSString *> *alternateArguments) {
+    if(OrbitMethodMatches(cls,name,result,arguments) ||
+       (alternateArguments && OrbitMethodMatches(cls,name,result,alternateArguments))) return nil;
+    NSMutableDictionary *details=[@{@"class":className,@"selector":name} mutableCopy];
+    Method method=cls?class_getInstanceMethod(cls,NSSelectorFromString(name)):NULL;
+    if(!method) {
+        details[@"reason"]=cls?@"missing-selector":@"missing-class";
+        return details;
+    }
+    details[@"reason"]=@"abi-mismatch";
+    details[@"expectedReturn"]=@(result);
+    details[@"expectedArguments"]=alternateArguments?@[arguments,alternateArguments]:@[arguments];
+    char *type=method_copyReturnType(method);
+    details[@"actualReturn"]=type?@(type):@"?";
+    free(type);
+    NSMutableArray *actual=[NSMutableArray array];
+    for(unsigned int i=2;i<method_getNumberOfArguments(method);i++) {
+        type=method_copyArgumentType(method,i);
+        [actual addObject:type?@(type):@"?"];
+        free(type);
+    }
+    details[@"actualArguments"]=actual;
+    return details;
+}
+BOOL OrbitLegacyFinalHookOmitted(BOOL legacySceneOS, Class remoteClass, NSDictionary *failure) {
+    return legacySceneOS && remoteClass &&
+        [failure[@"reason"] isEqual:@"missing-selector"] &&
+        [failure[@"selector"] isEqual:@"_performUpdateWithoutActivation:"] &&
+        !class_getInstanceMethod(remoteClass,NSSelectorFromString(@"hook__performUpdateWithoutActivation:"));
 }
 // End of Foundation-only ABI guard.
 
@@ -72,7 +105,7 @@ BOOL OrbitMethodMatches(Class cls, NSString *name, const char *result, NSArray<N
 - (CGRect)statusBarAvoidanceFrame;
 @end
 
-static char SnapshotKey, ConstraintsKey, HostingPlacementKey, ViewportReadyKey;
+static char SnapshotKey, ConstraintsKey, HostingPlacementKey, GeometryLogKey, ViewportReadyKey;
 static char UIKitSyncSignatureKey, UIKitSyncPendingKey;
 static Class WindowClass, DockClass;
 static IMP OriginalInit, OriginalSetup, OriginalVertical, OriginalFrame;
@@ -83,9 +116,11 @@ static IMP OriginalMinimize;
 static IMP OriginalPiPStopped;
 static IMP OriginalPiPStarting;
 static IMP OriginalWindowDidAddSubview;
+static __weak UIView *NativeDockSurface;
 static char DockVisibilityKey;
 static IMP OriginalSceneSettings, OriginalPresenter;
 static IMP OriginalFinalSettings;
+static BOOL LegacyFinalHookOmitted;
 static IMP OriginalInitialSettings;
 static UIViewController *InitialSceneWindow;
 static void InstallFinalSceneHook(void);
@@ -96,14 +131,6 @@ static Class HostClass(NSString *name) {
 }
 static BOOL Fullscreen(void) { return [LCOrbitMultitask isManagingWindows]; }
 static UIViewController *SceneController(UIViewController *window) { return [(id)window appSceneVC]; }
-// Scene foreground follows view visibility: hidden guests are
-// backgrounded (video resign-pauses, music keeps background audio),
-// visible guests are foreground. Every scene settings path applies
-// this so a stale native update cannot revive a hidden guest or
-// revoke the selected guest.
-static BOOL OrbitSceneForeground(UIViewController *window) {
-    return !window.view.hidden && window.view.alpha>.01;
-}
 // PiP and the task overview temporarily own the live Guest surface. Do not
 // change its decorated window or scene geometry until the owner restores it.
 static BOOL OrbitPiPProtectedWindow(UIViewController *window) {
@@ -336,6 +363,86 @@ static BOOL FullscreenGeometry(UIViewController *window,CGRect *frame,UIInterfac
     *orientation=direction;*insets=safe;
     return YES;
 }
+static void RecordGeometry(NSString *stage,UIViewController *window,id settings) {
+    if(!NSThread.isMainThread || !window) return;
+    NSMutableDictionary *counts=objc_getAssociatedObject(window,&GeometryLogKey);
+    if(!counts) {
+        counts=[NSMutableDictionary dictionary];
+        objc_setAssociatedObject(window,&GeometryLogKey,counts,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    NSUInteger count=[counts[stage] unsignedIntegerValue];
+    if(count>=4) return;
+    counts[stage]=@(count+1);
+    UIViewController *scene=SceneController(window);
+    UIView *hosting=[(id)scene contentView];
+    UIView *parent=hosting.superview;
+    UIWindow *host=window.view.window ?: window.parentViewController.view.window;
+    NSMutableDictionary *details=[@{@"stage":stage,@"sample":@(count+1),
+        @"geometryPolicy":@"per-app-viewport-v6",
+        @"uikitSafeAreaExperiment":@(UIKitTopInsetEnhanced([(id)scene bundleId])),
+        @"effectiveHostInsets":NSStringFromUIEdgeInsets(
+            UIKitTopInsetEnhanced([(id)scene bundleId]) && host?
+            HostUIKitSafeInsets(host):host?host.safeAreaInsets:UIEdgeInsetsZero),
+        @"viewportReady":@([objc_getAssociatedObject(window,&ViewportReadyKey) boolValue]),
+        @"appOwnsTopInset":@(GuestOwnsTopInset([(id)scene bundleId])),
+        @"decoratedFrame":NSStringFromCGRect(window.view.frame),
+        @"sceneViewFrame":NSStringFromCGRect(scene.view.frame),
+        @"guestBundle":[(id)scene bundleId]?:@"unknown",
+        @"guestContainer":[(id)scene dataUUID]?:@"unknown",
+        @"window":[NSString stringWithFormat:@"%p",window],
+        @"hostBounds":NSStringFromCGRect(host?host.bounds:CGRectZero),
+        @"hostInsets":NSStringFromUIEdgeInsets(host?host.safeAreaInsets:UIEdgeInsetsZero),
+        @"hostingBounds":NSStringFromCGRect(hosting?hosting.bounds:CGRectZero),
+        @"hostingFrame":NSStringFromCGRect(hosting?hosting.frame:CGRectZero),
+        @"parentSafeRect":NSStringFromCGRect(parent?parent.safeAreaLayoutGuide.layoutFrame:CGRectZero),
+        @"attached":@(host && hosting.window==host),
+        @"hostStatusBarFrame":NSStringFromCGRect(host.windowScene.statusBarManager.statusBarFrame),
+        @"orientation":@(host.windowScene.interfaceOrientation)} mutableCopy];
+    CGRect frame;UIInterfaceOrientation orientation;UIEdgeInsets insets;
+    if(FullscreenGeometry(window,&frame,&orientation,&insets)) {
+        details[@"insetSource"]=UIKitTopInsetEnhanced([(id)scene bundleId])?@"uikit-window":
+            (HostedSafeArea(window,frame,orientation,&insets)?@"hosting-viewport":@"host-fallback");
+        details[@"resolvedInsets"]=NSStringFromUIEdgeInsets(insets);
+    }
+    if(hosting && parent && host && hosting.window==host && parent.window==host)
+        details[@"safeRectInHosting"]=NSStringFromCGRect(
+            [hosting convertRect:parent.safeAreaLayoutGuide.layoutFrame fromView:parent]);
+    if(hosting) details[@"nativeGeometryAPI"]=@(OrbitMethodMatches(object_getClass(hosting),
+        @"applyViewGeometryToSettings:",@encode(void),@[@"@"]));
+    if(hosting) details[@"hostingTransform"]=NSStringFromCGAffineTransform(hosting.transform);
+    Class cls=object_getClass(settings);
+    if(OrbitMethodMatches(cls,@"frame",@encode(CGRect),@[]))
+        details[@"settingsFrame"]=NSStringFromCGRect([(id)settings frame]);
+    for(NSString *name in @[@"peripheryInsets",@"safeAreaInsetsPortrait",@"safeAreaEdgeInsets"])
+        if(OrbitMethodMatches(cls,name,@encode(UIEdgeInsets),@[]))
+            details[name]=NSStringFromUIEdgeInsets(((UIEdgeInsets(*)(id,SEL))objc_msgSend)(settings,NSSelectorFromString(name)));
+    for(NSString *name in @[@"interfaceOrientation",@"deviceOrientation"])
+        if(OrbitMethodMatches(cls,name,@encode(NSInteger),@[]))
+            details[name]=@(((NSInteger(*)(id,SEL))objc_msgSend)(settings,NSSelectorFromString(name)));
+    if(OrbitMethodMatches(cls,@"statusBarDisabled",@encode(BOOL),@[]))
+        details[@"statusBarDisabled"]=@([(id)settings statusBarDisabled]);
+    if(OrbitMethodMatches(cls,@"statusBarHeight",@encode(double),@[]))
+        details[@"statusBarHeight"]=@([(id)settings statusBarHeight]);
+    if(OrbitMethodMatches(cls,@"statusBarAvoidanceFrame",@encode(CGRect),@[]))
+        details[@"statusBarAvoidanceFrame"]=NSStringFromCGRect([(id)settings statusBarAvoidanceFrame]);
+    // Compare the desired mutable transaction with the FBScene's last exposed
+    // settings. On the iOS 18+ hosting path these are not necessarily the same.
+    id presenter=[(id)scene presenter];
+    id remote=[presenter respondsToSelector:@selector(scene)]?[presenter scene]:nil;
+    id committed=[remote respondsToSelector:NSSelectorFromString(@"settings")]?
+        ((id(*)(id,SEL))objc_msgSend)(remote,NSSelectorFromString(@"settings")):nil;
+    Class committedClass=object_getClass(committed);
+    if(committed) {
+        details[@"remoteSettingsClass"]=NSStringFromClass(committedClass);
+        if(OrbitMethodMatches(committedClass,@"frame",@encode(CGRect),@[]))
+            details[@"remoteFrame"]=NSStringFromCGRect([(id)committed frame]);
+        for(NSString *name in @[@"peripheryInsets",@"safeAreaInsetsPortrait",@"safeAreaEdgeInsets"])
+            if(OrbitMethodMatches(committedClass,name,@encode(UIEdgeInsets),@[]))
+                details[ [@"remote." stringByAppendingString:name] ]=
+                    NSStringFromUIEdgeInsets(((UIEdgeInsets(*)(id,SEL))objc_msgSend)(committed,NSSelectorFromString(name)));
+    }
+    [LCOrbitLog appendEvent:@"multitask-geometry-v2" details:details kind:@"runtime"];
+}
 static void ApplyGeometry(UIViewController *window,id settings,CGRect frame,UIInterfaceOrientation orientation,UIEdgeInsets insets) {
     [settings setInterfaceOrientation:orientation];
     if([settings respondsToSelector:@selector(setDeviceOrientation:)]) {
@@ -395,6 +502,8 @@ static void LayoutFullscreen(UIViewController *window) {
     if(!window.isViewLoaded || !scene || ![(id)window navigationBar]) return;
     CGRect frame;UIInterfaceOrientation orientation;UIEdgeInsets insets;
     if(!FullscreenGeometry(window,&frame,&orientation,&insets)) return;
+    RememberAppearance(window);
+    PositionHostingView(window,YES);
     UIView *view=window.view;
     UIWindow *host=view.window ?: window.parentViewController.view.window;
     UIView *mounted=[(id)scene contentView];
@@ -403,10 +512,6 @@ static void LayoutFullscreen(UIViewController *window) {
     CGRect viewport=GuestViewport(host.bounds,host.safeAreaInsets,
         [objc_getAssociatedObject(window,&ViewportReadyKey) boolValue] && !GuestOwnsTopInset([(id)scene bundleId]));
     if(!OrbitValidFrame(viewport)) return;
-    // Only take over the hosting container once geometry is valid;
-    // moving it to the root front and then bailing covered the host.
-    RememberAppearance(window);
-    PositionHostingView(window,YES);
     if(view.superview) {
         CGRect physical=[view.superview convertRect:viewport fromView:host];
         if(!OrbitValidFrame(physical)) return;
@@ -458,6 +563,7 @@ static void UpdateScene(UIViewController *window,id baseSettings) {
     [window.view layoutIfNeeded];
     CGRect frame;UIInterfaceOrientation orientation;UIEdgeInsets insets;
     if(!FullscreenGeometry(window,&frame,&orientation,&insets)) return;
+    RecordGeometry(@"layout",window,nil);
     UIViewController *scene=SceneController(window);
     if(!scene) return;
     // Remember only the resolved UIKit experiment geometry. A later host safe
@@ -477,9 +583,7 @@ static void UpdateScene(UIViewController *window,id baseSettings) {
         } else {
             [settings setDeviceOrientation:UIDevice.currentDevice.orientation];
         }
-        // Layout passes also run for hidden background guests; forcing
-        // foreground there resurrected their playback on the host page.
-        [settings setForeground:OrbitSceneForeground(strongWindow)];
+        [settings setForeground:YES];
         ApplyGeometry(strongWindow,settings,frame,orientation,insets);
     }];
 }
@@ -491,9 +595,15 @@ static void UIKitResyncIfChanged(UIViewController *window,NSString *trigger) {
     NSString *previous=objc_getAssociatedObject(window,&UIKitSyncSignatureKey);
     if([previous isEqualToString:signature]) return;
     UIViewController *scene=SceneController(window);
+    [LCOrbitLog appendEvent:@"uikit-host-safe-area-change"
+        details:@{@"guestBundle":[(id)scene bundleId]?:@"unknown",
+                  @"trigger":trigger?:@"unknown",@"previous":previous?:@"none",
+                  @"resolved":signature} kind:@"runtime"];
+    RecordGeometry(@"uikit-before-resync",window,nil);
     // UpdateScene caches the new signature before touching the FBScene. If the
     // remote update itself causes another UIKit layout pass it cannot loop.
     UpdateScene(window,nil);
+    RecordGeometry(@"uikit-after-resync",window,nil);
 }
 static void UIKitScheduleGeometryProbe(UIViewController *window,NSTimeInterval delay,NSString *trigger) {
     if(!NSThread.isMainThread || !Fullscreen() || OrbitPiPProtectedWindow(window) ||
@@ -520,13 +630,6 @@ static void SceneSettings(id scene,SEL selector,void (^block)(id)) {
     // Preserve the caller even while UIKit is changing/attaching the window.
     ((void(*)(id,SEL,id))OriginalSceneSettings)(scene,selector,^(id settings) {
         if(block) block(settings);
-        // Symmetric grant: hidden guests are forced background AND
-        // visible guests forced foreground. A stale native update
-        // landing after selection otherwise revoked the picked
-        // guest's foreground/playback permission (scene stayed
-        // background, video never resumed).
-        if([settings respondsToSelector:@selector(setForeground:)])
-            [settings setForeground:OrbitSceneForeground(window)];
         CGRect frame;UIInterfaceOrientation orientation;UIEdgeInsets insets;
         if(FullscreenGeometry(window,&frame,&orientation,&insets))
             ApplyGeometry(window,settings,frame,orientation,insets);
@@ -548,16 +651,11 @@ static void FinalSceneSettings(id remote,SEL selector,void (^block)(id,id)) {
     // without forcing a recursive UIKit layout inside the remote transaction.
     ((void(*)(id,SEL,id))OriginalFinalSettings)(remote,selector,^(id settings,id context) {
         if(block) block(settings,context);
-        // Symmetric grant: hidden guests are forced background AND
-        // visible guests forced foreground. A stale native update
-        // landing after selection otherwise revoked the picked
-        // guest's foreground/playback permission (scene stayed
-        // background, video never resumed).
-        if([settings respondsToSelector:@selector(setForeground:)])
-            [settings setForeground:OrbitSceneForeground(window)];
+        RecordGeometry(@"native-final",window,settings);
         CGRect frame;UIInterfaceOrientation orientation;UIEdgeInsets insets;
         if(FullscreenGeometry(window,&frame,&orientation,&insets))
             ApplyGeometry(window,settings,frame,orientation,insets);
+        RecordGeometry(@"plugin-final",window,settings);
     });
 }
 static void InitialSceneSettings(id parameters,SEL selector,void (^block)(id)) {
@@ -569,9 +667,11 @@ static void InitialSceneSettings(id parameters,SEL selector,void (^block)(id)) {
     // hosting constructor may already have created a remote scene at this point.
     ((void(*)(id,SEL,id))OriginalInitialSettings)(parameters,selector,^(id settings) {
         if(block) block(settings);
+        RecordGeometry(@"initial-native",window,settings);
         CGRect frame;UIInterfaceOrientation orientation;UIEdgeInsets insets;
         if(FullscreenGeometry(window,&frame,&orientation,&insets))
             ApplyGeometry(window,settings,frame,orientation,insets);
+        RecordGeometry(@"initial-plugin",window,settings);
     });
 }
 static void PresenterReady(id scene,SEL selector) {
@@ -587,6 +687,7 @@ static void PresenterReady(id scene,SEL selector) {
         objc_setAssociatedObject(window,&ViewportReadyKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         LayoutFullscreen(window);
         [window.view layoutIfNeeded];
+        RecordGeometry(@"presenter-before",window,nil);
     }
     InitialSceneWindow=managed?window:nil;
     @try {
@@ -596,6 +697,7 @@ static void PresenterReady(id scene,SEL selector) {
     }
     if(managed) {
         objc_setAssociatedObject(window,&ViewportReadyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        RecordGeometry(@"presenter-mounted",window,nil);
         [window.view layoutIfNeeded];
         UpdateScene(window,nil);
         // On iOS 27 the host UIWindow may resolve its Dynamic Island safe
@@ -625,11 +727,7 @@ static void RestoreAppearance(UIViewController *window) {
     window.view.autoresizingMask=[snapshot[@"autoresizing"] unsignedIntegerValue];
     window.view.layer.cornerRadius=[snapshot[@"radius"] doubleValue];
     window.view.layer.borderWidth=[snapshot[@"border"] doubleValue];
-    // Snapshot may predate activation (captured while backgrounded):
-    // restoring its hidden=YES hid the foreground guest on mode-off.
-    BOOL currentlyVisible=!window.view.hidden&&window.view.alpha>.01;
-    window.view.hidden=currentlyVisible?NO:[snapshot[@"hidden"] boolValue];
-    window.view.alpha=1;
+    window.view.hidden=[snapshot[@"hidden"] boolValue];window.view.alpha=1;
     [(id)window setIsMaximized:[snapshot[@"maximized"] boolValue]];
     CGFloat scale=[snapshot[@"scale"] doubleValue];
     [(id)window setScaleRatio:scale];
@@ -650,8 +748,6 @@ static void RestoreAppearance(UIViewController *window) {
     // This controller returns to LC's decorated (non-native-window) path,
     // whose original AppScene initialization disables the Guest status bar.
     [(id)SceneController(window) updateSettingsWithBlock:^(id settings) {
-        if(!window.view.hidden && [settings respondsToSelector:@selector(setForeground:)])
-            [settings setForeground:YES];
         if([settings respondsToSelector:@selector(setStatusBarDisabled:)]) [settings setStatusBarDisabled:YES];
         if([settings respondsToSelector:@selector(setStatusBarHeight:)]) [settings setStatusBarHeight:0];
         if([settings respondsToSelector:@selector(setStatusBarAvoidanceFrame:)]) [settings setStatusBarAvoidanceFrame:CGRectZero];
@@ -659,137 +755,12 @@ static void RestoreAppearance(UIViewController *window) {
     [(id)window appSceneVCWillActivateScene:SceneController(window)];
 }
 
-// Native-equivalent scene state: a hidden guest must leave the
-// foreground, or it never resigns active and video keeps playing on
-// the host page. Activating returns it to foreground (UpdateScene
-// also does). PiP/deck-protected windows never reach SetVisible.
-static void SetSceneForeground(UIViewController *window,BOOL foreground) {
-    if(!window || !Fullscreen()) return;
-    id scene=SceneController(window);
-    SEL running=NSSelectorFromString(@"isAppRunning");
-    if(![scene respondsToSelector:running] ||
-       !((BOOL(*)(id,SEL))objc_msgSend)(scene,running)) return;
-    if(![scene respondsToSelector:@selector(updateSettingsWithBlock:)]) return;
-    [(id)scene updateSettingsWithBlock:^(id settings) {
-        if([settings respondsToSelector:@selector(setForeground:)])
-            [settings setForeground:foreground];
-    }];
-}
-// Card-content cache: a background guest's live remote surface
-// renders blank white in the deck (scene backgrounded), so capture
-// a usable snapshot while the guest is still visible, right before
-// hiding it. The deck shows this cached poster instead of the
-// blank live surface; no scene is woken, playback state untouched.
-static BOOL CardPosterUsable(UIImage *image) {
-    CGImageRef cg=image.CGImage;
-    if(!cg) return NO;
-    enum { W=24,H=48 };
-    unsigned char px[W*H*4]={0};
-    CGColorSpaceRef space=CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx=CGBitmapContextCreate(px,W,H,8,W*4,space,kCGImageAlphaPremultipliedLast);
-    CGColorSpaceRelease(space);
-    if(!ctx) return NO;
-    CGContextDrawImage(ctx,CGRectMake(0,0,W,H),cg);
-    CGContextRelease(ctx);
-    double alpha=0,mean=0,var=0;int n=W*H,away=0;
-    for(int i=0;i<n;i++){alpha+=px[i*4+3];mean+=(px[i*4]+px[i*4+1]+px[i*4+2])/3.0;}
-    alpha/=n;mean/=n;
-    for(int i=0;i<n;i++){double v=(px[i*4]+px[i*4+1]+px[i*4+2])/3.0-mean;var+=v*v;if(fabs(v)>24)away++;}
-    var/=n;
-    return alpha>200&&var>40&&away>n/33;
-}
-// Freeze the visible guest surface into a retained image, the
-// native card texture. A snapshot VIEW of a remote layer-host
-// goes transparent once the guest scene backgrounds (its
-// compositor content disconnects), so storing the view itself
-// produced grey card + centre icon while counting as content.
-// Try each capture route the render server offers for remote
-// content; the strict usable check rejects blank results, so a
-// failed route never replaces real content.
-static UIImage *FreezeCardPoster(UIView *view) {
-    if(!view||CGRectIsEmpty(view.bounds)) return nil;
-    CGFloat scale=MIN(1.5,390.0/MAX(1,view.bounds.size.width));
-    UIGraphicsImageRendererFormat *format=[UIGraphicsImageRendererFormat defaultFormat];
-    format.scale=scale;format.opaque=YES;
-    UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc] initWithSize:view.bounds.size format:format];
-    // Route 1: snapshot view drawn after screen updates commit.
-    UIView *snapshot=[view snapshotViewAfterScreenUpdates:YES];
-    if(snapshot) {
-        __block BOOL drew=NO;
-        UIImage *image=[renderer imageWithActions:^(UIGraphicsImageRendererContext *context){
-            drew=[snapshot drawViewHierarchyInRect:view.bounds afterScreenUpdates:YES];
-        }];
-        if(drew&&CardPosterUsable(image)) return image;
-    }
-    // Route 2: layer tree rendered directly; CALayerHost content
-    // is composited by the render server into the context even
-    // though hierarchy drawing only sees the hosting background.
-    {
-        UIImage *image=[renderer imageWithActions:^(UIGraphicsImageRendererContext *context){
-            [view.layer renderInContext:context.CGContext];
-        }];
-        if(CardPosterUsable(image)) return image;
-    }
-    // Route 3: hierarchy draw after screen updates.
-    {
-        __block BOOL drew=NO;
-        UIImage *image=[renderer imageWithActions:^(UIGraphicsImageRendererContext *context){
-            drew=[view drawViewHierarchyInRect:view.bounds afterScreenUpdates:YES];
-        }];
-        if(drew&&CardPosterUsable(image)) return image;
-    }
-    return nil;
-}
-static void CaptureCardPoster(UIViewController *window) {
-    UIView *view=window.view;
-    if(!view||view.hidden||view.alpha<=.01||CGRectIsEmpty(view.bounds)) return;
-    UIImage *image=FreezeCardPoster(view);
-    if(image) {
-        objc_setAssociatedObject(window,@selector(orbit_cardPoster),image,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return;
-    }
-    // Freeze failed (remote layer-host pixels cannot be drawn
-    // into an image). Keep an existing frozen image; otherwise
-    // retain the snapshot VIEW itself, captured now while the
-    // guest is still visible: the render server composites its
-    // remote content inside the card, which is the native card
-    // texture. Dropping it left the deck on the background
-    // guest's live surface, which renders blank WHITE.
-    id existing=objc_getAssociatedObject(window,@selector(orbit_cardPoster));
-    if([existing isKindOfClass:UIImage.class]) return;
-    UIView *snapshot=[view snapshotViewAfterScreenUpdates:NO];
-    if(!snapshot) return;
-    snapshot.userInteractionEnabled=NO;
-    snapshot.clipsToBounds=YES;
-    snapshot.hidden=NO;
-    snapshot.alpha=1;
-    objc_setAssociatedObject(snapshot,@selector(orbit_cardPosterSize),
-        [NSValue valueWithCGSize:view.bounds.size],OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(window,@selector(orbit_cardPoster),snapshot,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
 static void SetVisible(UIViewController *window,SEL selector,BOOL visible) {
     if(OrbitPiPProtectedWindow(window)) return;
-    if(!visible) CaptureCardPoster(window);
     [window.view.layer removeAllAnimations];
     window.view.transform=CGAffineTransformIdentity;
     window.view.alpha=visible?1:0;
     window.view.hidden=!visible;
-    SetSceneForeground(window,visible);
-    if(visible) {
-        // Leaf-only unhide left a hidden hosting branch / scene
-        // content over the host: app "opened" but grey/invisible.
-        for(UIView *ancestor=window.view.superview;ancestor&&![ancestor isKindOfClass:UIWindow.class];ancestor=ancestor.superview) {
-            ancestor.hidden=NO;
-            if(ancestor.alpha<1)ancestor.alpha=1;
-        }
-        UIViewController *scene=SceneController(window);
-        UIView *content=[(id)scene contentView];
-        for(UIView *view in @[scene.view?:[NSNull null],content?:[NSNull null]]) {
-            if(![view isKindOfClass:UIView.class])continue;
-            view.hidden=NO;
-            if(view.alpha<1)view.alpha=1;
-        }
-    }
 }
 static void NotifyReactivatedGuest(UIViewController *window) {
     if(!Fullscreen() || !window || OrbitPiPProtectedWindow(window)) return;
@@ -801,17 +772,15 @@ static void NotifyReactivatedGuest(UIViewController *window) {
     // Activation changes the host's remote scene, not necessarily the Guest's
     // UIApplication state. Wake the correct LiveProcess after that transaction.
     [LCOrbitGuestUIKitDiagnostics notifyGuestActivatedBundle:bundle container:container];
+    [LCOrbitLog appendEvent:@"guest-uikit-activation-sent" details:@{
+        @"guestBundle":bundle,@"guestContainer":container,
+        @"trigger":@"host-task-activation"} kind:@"runtime"];
 }
 static void Activate(UIViewController *window,SEL selector) {
-    // Explicit activation must foreground even if config was just
-    // toggled off; early-return left the deck dismissed over grey.
-    if(!window || OrbitPiPProtectedWindow(window)) return;
-    BOOL shown=NO;
-    if(Fullscreen()) for(UIViewController *other in [LCOrbitMultitask windows]) {
+    if(![LCOrbitMultitask isEnabled] || OrbitPiPProtectedWindow(window)) return;
+    if(Fullscreen()) for(UIViewController *other in [LCOrbitMultitask windows])
         SetVisible(other,selector,other==window);
-        if(other==window) shown=YES;
-    }
-    if(!shown) SetVisible(window,selector,YES);
+    SetVisible(window,selector,YES);
     [window.view.superview bringSubviewToFront:window.view];
     [LCOrbitMultitask didActivateWindow:window];
     if(Fullscreen()) {
@@ -908,54 +877,9 @@ static BOOL OrbitDockShouldSuppress(BOOL bead,NSString *name,BOOL rootView) {
     return [name rangeOfString:@"HostingView"].location!=NSNotFound &&
            [name rangeOfString:@"AnyView"].location!=NSNotFound;
 }
-// Host-panel exemption: a narrow/bottom HostingView<AnyView> is not
-// always the native Dock -- a host settings/search panel or a
-// windowed guest can match the same geometry, and hiding it leaves
-// a dead/grey page. The Dock rail contains only icons/buttons, so a
-// subtree with text input, sliders or switches, a first responder,
-// or the root view itself is host content, never the Dock.
-static BOOL IsHostPanelSurface(UIView *view,UIWindow *window) {
-    UIView *root=window.rootViewController.view;
-    if(root && root!=view && [root isDescendantOfView:view]) return YES;
-    NSMutableArray<UIView *> *stack=[NSMutableArray arrayWithObject:view];
-    NSUInteger visited=0;
-    while(stack.count) {
-        UIView *current=stack.lastObject;[stack removeLastObject];
-        if(++visited>2000) return YES; // far larger than a dock rail
-        if(current.isFirstResponder ||
-           [current isKindOfClass:UITextField.class] ||
-           [current isKindOfClass:UITextView.class] ||
-           [current isKindOfClass:UISlider.class] ||
-           [current isKindOfClass:UISwitch.class]) return YES;
-        [stack addObjectsFromArray:current.subviews];
-    }
-    return NO;
-}
 static BOOL IsNativeDockSurface(UIView *view,UIWindow *window) {
-    if(!view || !window || view.superview!=window ||
-       !OrbitDockShouldSuppress(YES,NSStringFromClass(view.class),view==window.rootViewController.view))
-        return NO;
-    // The native Dock is a narrow edge strip (default width 90,
-    // collapsed button <=80). A full-screen HostingView<AnyView> is
-    // host content: hiding it leaves the window's placeholder
-    // background as a uniform gray screen with no tab bar.
-    CGRect f=view.frame,b=window.bounds;
-    if(f.size.width<=0 || f.size.height<=0 || b.size.width<=0 || b.size.height<=0) return NO;
-    // Side strip (collapsed button or expanded rail) or a bottom bar.
-    // Edge proximity keeps a narrow host panel in the middle of the
-    // screen from being mistaken for the native Dock, while the wider
-    // limits cover landscape / larger collapsed frames that previously
-    // slipped through and popped out occasionally.
-    BOOL sideStrip=f.size.width<=180 && f.size.width<b.size.width*.45 &&
-        f.size.height<b.size.height*.98 &&
-        (CGRectGetMinX(f)<=28 || CGRectGetMaxX(f)>=b.size.width-28);
-    BOOL bottomBar=f.size.height<=150 && f.size.height<b.size.height*.3 &&
-        f.size.width<b.size.width*.95 && CGRectGetMaxY(f)>=b.size.height-28;
-    if(!sideStrip && !bottomBar) return NO;
-    // Host-panel subtree walk last: a full-screen hosting view
-    // fails geometry above and never pays the up-to-2000-node
-    // traversal. Pure predicate reorder, same result per view.
-    return !IsHostPanelSurface(view,window);
+    return view && window && view.superview==window &&
+       OrbitDockShouldSuppress(YES,NSStringFromClass(view.class),view==window.rootViewController.view);
 }
 static void ApplyDockSurfaceVisibility(UIView *view,BOOL suppress) {
     if(!view) return;
@@ -969,79 +893,37 @@ static void ApplyDockSurfaceVisibility(UIView *view,BOOL suppress) {
         objc_setAssociatedObject(view,&DockVisibilityKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
 }
-static BOOL IsNativeDockCandidate(UIView *view,UIWindow *window) {
-    // Class match only, geometry may not be settled yet when SwiftUI
-    // first adds the surface (frame zero / mid-animation). Candidates
-    // only trigger a re-check; hiding still requires IsNativeDockSurface.
-    return view && window && view.superview==window &&
-       OrbitDockShouldSuppress(YES,NSStringFromClass(view.class),view==window.rootViewController.view);
-}
 static void SyncNativeDockSurface(void) {
     if(![LCOrbitHost isHostUI] || !DockClass) return;
-    BOOL bead=BeadMenu();
-    // Scan every surface on every sync: LC can replace its Dock view or
-    // add a second one, and a single cached surface left the new one
-    // visible (native plugin occasionally popping out). Views we hid
-    // that no longer match (frame became full-screen host content) are
-    // restored, so this cannot leave a gray screen / missing tab bar.
-    for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if(![scene isKindOfClass:UIWindowScene.class]) continue;
-        for(UIWindow *window in ((UIWindowScene *)scene).windows) {
-            if(window.windowLevel!=UIWindowLevelNormal) continue;
-            for(UIView *view in [window.subviews copy]) {
-                if(IsNativeDockSurface(view,window)) {
-                    ApplyDockSurfaceVisibility(view,bead);
-                } else if(bead && IsNativeDockCandidate(view,window) &&
-                          !IsHostPanelSurface(view,window) &&
-                          (view.frame.size.width<=0 || view.frame.size.height<=0 ||
-                           (view.frame.size.width<=180 &&
-                            (CGRectGetMinX(view.frame)<=28 ||
-                             CGRectGetMaxX(view.frame)>=window.bounds.size.width-28 ||
-                             CGRectGetMaxY(view.frame)>=window.bounds.size.height-28)))) {
-                    // Provisional hide while SwiftUI is still sizing /
-                    // animating the surface in: waiting for the final
-                    // frame is exactly when the blue button flashed
-                    // visible. If it settles into full-screen host
-                    // content, the scheduled re-checks restore it.
-                    ApplyDockSurfaceVisibility(view,YES);
-                } else if(objc_getAssociatedObject(view,&DockVisibilityKey)) {
-                    ApplyDockSurfaceVisibility(view,NO);
+    if(!NativeDockSurface || !NativeDockSurface.superview) {
+        NativeDockSurface=nil;
+        for(UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if(![scene isKindOfClass:UIWindowScene.class]) continue;
+            for(UIWindow *window in ((UIWindowScene *)scene).windows) {
+                if(window.windowLevel!=UIWindowLevelNormal) continue;
+                for(UIView *view in window.subviews) if(IsNativeDockSurface(view,window)) {
+                    NativeDockSurface=view;
+                    break;
                 }
+                if(NativeDockSurface) break;
             }
+            if(NativeDockSurface) break;
         }
     }
-}
-static NSUInteger NativeDockSyncGeneration=0;
-static void ScheduleNativeDockSync(void) {
-    // Native showDock is deferred and animated: the surface may be added
-    // after our hook runs, or start with an unsettled frame that fails
-    // the geometry check. Re-check a few times over the animation so it
-    // is hidden as soon as it settles, instead of staying visible.
-    NSUInteger generation=++NativeDockSyncGeneration;
-    // Longer tail: a provisionally hidden host surface that only
-    // settles to full-screen after >1.2s (slow return from guest /
-    // background) otherwise stayed hidden -- uniform grey host page
-    // with no tab bar and no way back. Late re-checks restore it;
-    // a real Dock strip still matches and stays suppressed.
-    for(NSNumber *delay in @[@.05,@.15,@.35,@.7,@1.2,@2.0,@3.5]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(delay.doubleValue*NSEC_PER_SEC)),
-                       dispatch_get_main_queue(),^{
-            if(generation==NativeDockSyncGeneration) SyncNativeDockSurface();
-        });
-    }
+    ApplyDockSurfaceVisibility(NativeDockSurface,BeadMenu());
 }
 static void WindowDidAddSubview(UIWindow *window,SEL selector,UIView *subview) {
     ((void(*)(id,SEL,id))OriginalWindowDidAddSubview)(window,selector,subview);
-    if([LCOrbitHost isHostUI] && IsNativeDockCandidate(subview,window)) {
+    if([LCOrbitHost isHostUI] && IsNativeDockSurface(subview,window)) {
+        NativeDockSurface=subview;
         SyncNativeDockSurface();
-        ScheduleNativeDockSync();
+        [LCOrbitLog appendEvent:@"native-dock-attached" details:@{@"microbead":@(BeadMenu())} kind:@"runtime"];
     }
 }
 static void ShowDock(id dock,SEL selector) {
     if(BeadMenu()) {
         // Task registration should not open another menu or show LC's Dock.
         SyncNativeDockSurface();
-        ScheduleNativeDockSync();
     } else ((void(*)(id,SEL))OriginalShowDock)(dock,selector);
 }
 static void ShowHidden(id dock,SEL selector) {
@@ -1056,11 +938,10 @@ static void HostingBringToFront(UIView *hosting,SEL selector,UIView *view) {
     ((void(*)(id,SEL,id))OriginalBringToFront)(hosting,selector,view);
     if(![LCOrbitMultitask isEnabled]) return;
     // LC's Swift Dock reorders the task view directly, bypassing orbit_activate.
-    NSArray *windows=[LCOrbitMultitask windows]; // one snapshot, not two
-    for(UIViewController *window in windows) {
+    for(UIViewController *window in [LCOrbitMultitask windows]) {
         if(window.view!=view) continue;
         if(OrbitPiPProtectedWindow(window)) break;
-        if(Fullscreen()) for(UIViewController *other in windows)
+        if(Fullscreen()) for(UIViewController *other in [LCOrbitMultitask windows])
             SetVisible(other,selector,other==window);
         [LCOrbitMultitask didActivateWindow:window];
         if(Fullscreen()) {
@@ -1082,7 +963,7 @@ static void Replace(Class cls,NSString *name,IMP replacement,IMP *original) {
     class_replaceMethod(cls,selector,replacement,method_getTypeEncoding(method));
 }
 static void InstallFinalSceneHook(void) {
-    if(OriginalFinalSettings) return;
+    if(LegacyFinalHookOmitted || OriginalFinalSettings) return;
     Class cls=HostClass(@"FBScene");
     // UIKitFixesInit swaps these methods when the first AppScene is created.
     // Installing on LC's original-method alias afterwards keeps our geometry
@@ -1141,9 +1022,15 @@ static void PiPStarting(id manager,SEL selector,id controller) {
                       module:@"LCFloatingMenu"];
     for(UIViewController *window in [self windows])
         if([[(id)SceneController(window) bundleId] isEqual:bundle]) {
+            objc_setAssociatedObject(window,&GeometryLogKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(window,&UIKitSyncSignatureKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     [LCOrbitGuestUIKitDiagnostics synchronizeUIKitModesToGuests];
+    [LCOrbitLog appendEvent:@"guest-top-inset-mode"
+                   details:@{@"guestBundle":bundle,@"mode":@(mode),
+                       @"physicalTopAvoidanceEnabled":@(mode==2),
+                       @"uikitSafeAreaExperiment":@(mode==1),
+                       @"appOwnsTopInset":@(mode!=2)} kind:@"runtime"];
     [self refreshPresentation];
 }
 + (BOOL)usesAppTopInsetForBundle:(NSString *)bundle { return PhysicalTopAvoidanceEnabled(bundle); }
@@ -1152,9 +1039,11 @@ static void PiPStarting(id manager,SEL selector,id controller) {
     [LCOrbitStorage setObject:@(enabled) forKey:[@"guestOwnTopInset." stringByAppendingString:bundle] module:@"LCFloatingMenu"];
     for(UIViewController *window in [self windows])
         if([[(id)SceneController(window) bundleId] isEqual:bundle]) {
+            objc_setAssociatedObject(window,&GeometryLogKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(window,&UIKitSyncSignatureKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     [LCOrbitGuestUIKitDiagnostics synchronizeUIKitModesToGuests];
+    [LCOrbitLog appendEvent:@"guest-top-inset-mode" details:@{@"guestBundle":bundle,@"physicalTopAvoidanceEnabled":@(enabled),@"appOwnsTopInset":@(GuestOwnsTopInset(bundle))} kind:@"runtime"];
     [self refreshPresentation];
 }
 + (BOOL)installHooksWithError:(NSError **)error {
@@ -1183,34 +1072,67 @@ static void PiPStarting(id manager,SEL selector,id controller) {
         @[@"setScaleRatio:",@"v",@[@(@encode(CGFloat))]],
         @[@"pidAvailableHandler",@"@?",@[]]];
     Class hostingClass=HostClass(@"VirtualWindowsHostView");
-    BOOL compatible=[WindowClass isSubclassOfClass:UIViewController.class] && sceneClass && DockClass &&
-        [hostingClass isSubclassOfClass:UIView.class] && OrbitMethodMatches(hostingClass,@"bringSubviewToFront:",@encode(void),@[@"@"]);
-    for(NSArray *method in methods)
-        compatible=compatible && OrbitMethodMatches(WindowClass,method[0],[method[1] UTF8String],method[2]);
-    for(NSString *method in @[@"showDock",@"showDockFromHidden",@"toggleDockVisibility",@"hideDock"])
-        compatible=compatible && OrbitMethodMatches(DockClass,method,@encode(void),@[]);
-    compatible=compatible && OrbitMethodMatches(sceneClass,@"updateSettingsWithBlock:",@encode(void),@[@"@?"])
-        && OrbitMethodMatches(sceneClass,@"setUpAppPresenter",@encode(void),@[])
-        && OrbitMethodMatches(sceneClass,@"delegate",@encode(id),@[])
-        && OrbitMethodMatches(sceneClass,@"setScaleRatio:",@encode(void),@[@(@encode(CGFloat))])
-        && OrbitMethodMatches(sceneClass,@"contentView",@encode(id),@[])
-        && OrbitMethodMatches(sceneClass,@"presenter",@encode(id),@[])
-        && OrbitMethodMatches(sceneClass,@"isAppRunning",@encode(BOOL),@[]);
-    Class remoteClass=HostClass(@"FBScene");
+    NSDictionary *failure=nil;
+    if(!WindowClass || ![WindowClass isSubclassOfClass:UIViewController.class])
+        failure=@{@"class":@"DecoratedAppSceneViewController",@"reason":WindowClass?@"wrong-superclass":@"missing-class"};
+    else if(!sceneClass) failure=@{@"class":@"AppSceneViewController",@"reason":@"missing-class"};
+    else if(!DockClass) failure=@{@"class":@"MultitaskDockManager",@"reason":@"missing-class"};
+    else if(!hostingClass || ![hostingClass isSubclassOfClass:UIView.class])
+        failure=@{@"class":@"VirtualWindowsHostView",@"reason":hostingClass?@"wrong-superclass":@"missing-class"};
+    if(!failure)
+        failure=OrbitMethodFailure(hostingClass,@"VirtualWindowsHostView",@"bringSubviewToFront:",@encode(void),@[@"@"],nil);
+    for(NSArray *method in methods) {
+        if(failure) break;
+        failure=OrbitMethodFailure(WindowClass,@"DecoratedAppSceneViewController",method[0],[method[1] UTF8String],method[2],nil);
+    }
+    for(NSString *method in @[@"showDock",@"showDockFromHidden",@"toggleDockVisibility",@"hideDock"]) {
+        if(failure) break;
+        failure=OrbitMethodFailure(DockClass,@"MultitaskDockManager",method,@encode(void),@[],nil);
+    }
+    NSArray *sceneMethods=@[
+        @[@"updateSettingsWithBlock:",@"v",@[@"@?"]],
+        @[@"setUpAppPresenter",@"v",@[]],@[@"delegate",@"@",@[]],
+        @[@"setScaleRatio:",@"v",@[@(@encode(CGFloat))]],
+        @[@"contentView",@"@",@[]],@[@"presenter",@"@",@[]],
+        @[@"isAppRunning",@(@encode(BOOL)),@[]]];
+    for(NSArray *method in sceneMethods) {
+        if(failure) break;
+        failure=OrbitMethodFailure(sceneClass,@"AppSceneViewController",method[0],[method[1] UTF8String],method[2],nil);
+    }
     // A real UIWindow callback catches Swift's deferred addSubview even if
     // its internal showDock() call bypasses the Objective-C selector hook.
-    compatible=compatible && OrbitMethodMatches(UIWindow.class,@"didAddSubview:",@encode(void),@[@"@"]);
-    compatible=compatible && (OrbitMethodMatches(remoteClass,@"_performUpdateWithoutActivation:",@encode(void),@[@"@?"]) ||
-        OrbitMethodMatches(remoteClass,@"_performUpdateWithoutActivation:",@encode(void),@[@"@"]));
+    if(!failure)
+        failure=OrbitMethodFailure(UIWindow.class,@"UIWindow",@"didAddSubview:",@encode(void),@[@"@"],nil);
+    BOOL legacySceneOS=NO;
+    if(@available(iOS 18.0,*)) {} else if(@available(iOS 17.0,*)) legacySceneOS=YES;
+    BOOL omitFinalHook=NO;
+    if(!failure) {
+        Class remoteClass=HostClass(@"FBScene");
+        failure=OrbitMethodFailure(remoteClass,@"FBScene",@"_performUpdateWithoutActivation:",@encode(void),@[@"@?"],@[@"@"]);
+        if(OrbitLegacyFinalHookOmitted(legacySceneOS,remoteClass,failure)) {
+            // LC's iOS 17 presenter sends updates through this method. The
+            // AppScene and initial-settings hooks remain mandatory.
+            failure=OrbitMethodFailure(remoteClass,@"FBScene",@"updateSettingsWithBlock:",@encode(void),@[@"@?"],@[@"@"]);
+            omitFinalHook=!failure;
+        }
+    }
     Class parametersClass=HostClass(@"FBSMutableSceneParameters");
-    compatible=compatible && (OrbitMethodMatches(parametersClass,@"updateSettingsWithBlock:",@encode(void),@[@"@?"]) ||
-        OrbitMethodMatches(parametersClass,@"updateSettingsWithBlock:",@encode(void),@[@"@"]));
-    if(!compatible || class_getInstanceMethod(WindowClass,NSSelectorFromString(@"orbit_activate")) ||
-       class_getInstanceMethod(WindowClass,NSSelectorFromString(@"orbit_setVisible:"))) {
+    if(!failure)
+        failure=OrbitMethodFailure(parametersClass,@"FBSMutableSceneParameters",@"updateSettingsWithBlock:",@encode(void),@[@"@?"],@[@"@"]);
+    for(NSString *selector in @[@"orbit_activate",@"orbit_setVisible:"]) {
+        if(failure) break;
+        if(class_getInstanceMethod(WindowClass,NSSelectorFromString(selector)))
+            failure=@{@"class":@"DecoratedAppSceneViewController",@"selector":selector,@"reason":@"already-present"};
+    }
+    if(failure) {
+        [LCOrbitLog appendEvent:@"multitask-preflight-rejected" details:failure kind:@"runtime"];
         if(error) *error=[NSError errorWithDomain:@"LCOrbitMultitask" code:1 userInfo:
             @{NSLocalizedDescriptionKey:@"当前 LC 的多任务窗口接口不兼容，未启用全屏接管。"}];
         return NO;
     }
+    LegacyFinalHookOmitted=omitFinalHook;
+    if(omitFinalHook)
+        [LCOrbitLog appendEvent:@"multitask-legacy-scene" details:@"iOS 17: final scene hook unavailable; using LC legacy updates" kind:@"runtime"];
     class_addMethod(WindowClass,NSSelectorFromString(@"orbit_setVisible:"),(IMP)SetVisible,"v@:B");
     class_addMethod(WindowClass,NSSelectorFromString(@"orbit_activate"),(IMP)Activate,"v@:");
     Replace(WindowClass,@"initWindowName:bundleId:dataUUID:rootVC:",(IMP)InitWindow,&OriginalInit);
@@ -1250,37 +1172,15 @@ static void PiPStarting(id manager,SEL selector,id controller) {
     }
     // Persist visibility across deferred native Dock animations and mode changes.
     SyncNativeDockSurface();
-    ScheduleNativeDockSync();
     if(Fullscreen() && found.count) {
         InstallFinalSceneHook();
         UIViewController *active=[self activeWindow];
-        // activeWindow is cleared by showHome/didHideWindow, so a tracked
-        // active guest should be foreground. Rotation (landscape ->
-        // portrait) can leave its view hidden/alpha 0 with stale
-        // landscape geometry; treating that as "no active" left the
-        // opened app gone and its card grey. Re-activate it instead,
-        // but only if it is still in the host hierarchy.
-        if(active && ![found containsObject:active]) active=nil;
-        // Cold entry into LC: no tracked active guest means the user is
-        // on the host home. Picking an arbitrary visible restored guest
-        // here foregrounded it over the host UI (parts missing, taps
-        // going to the guest) until the user re-entered.
+        if(active.view.hidden || active.view.alpha<.1) active=nil;
+        if(!active) for(UIViewController *window in found)
+            if(!window.view.hidden) active=window;
         for(UIViewController *window in found) LayoutFullscreen(window);
-        if(active && !OrbitPiPProtectedWindow(active)) {
-            // Tracked ActiveWindow can be stale (native reorder /
-            // grid launch bypassed orbit_activate): re-activating a
-            // hidden stale guest hid the app actually on screen,
-            // which then vanished on deck exit / foreground return.
-            BOOL activeVisible=!active.view.hidden&&active.view.alpha>.01&&active.view.window;
-            BOOL otherVisible=NO;
-            if(!activeVisible) for(UIViewController *window in found) {
-                if(window!=active&&!window.view.hidden&&window.view.alpha>.01&&window.view.window) {
-                    otherVisible=YES;break;
-                }
-            }
-            if(activeVisible||!otherVisible)
-                Activate(active,NSSelectorFromString(@"orbit_activate"));
-        }
+        if(active && !OrbitPiPProtectedWindow(active))
+            Activate(active,NSSelectorFromString(@"orbit_activate"));
     } else {
         BOOL restored=NO;
         for(UIViewController *window in found) {

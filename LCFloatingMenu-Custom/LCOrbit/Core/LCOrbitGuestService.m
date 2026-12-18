@@ -25,6 +25,15 @@ static BOOL OrbitGuestPathComponent(NSString *value) {
 static NSString *Canonical(NSString *path) {
     return [[path stringByStandardizingPath] stringByResolvingSymlinksInPath];
 }
+static NSString *SideStoreFramework(void) {
+    NSBundle *host=HostCall(NSUserDefaults.class,@"lcMainBundle");
+    if(![host isKindOfClass:NSBundle.class]) return nil;
+    NSString *path=[host.bundlePath stringByAppendingPathComponent:@"Frameworks/SideStoreApp.framework"];
+    BOOL directory=NO;
+    if(![NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&directory] || !directory) return nil;
+    return [NSFileManager.defaultManager fileExistsAtPath:
+        [path stringByAppendingPathComponent:@"LCAppInfo.plist"]]?path:nil;
+}
 static NSString *Container(NSDictionary *lc, NSString **reason) {
     id raw=lc[@"LCDataUUID"];
     NSString *uuid=String(raw);
@@ -131,6 +140,10 @@ static NSArray<NSDictionary *> *ScanInstalledApps(NSMutableArray<NSString *> *di
                 scope,entry,reason.length?reason:@"ready"]];
         }
     }
+    NSString *sideStore=SideStoreFramework();
+    if(sideStore.length) [list addObject:@{@"path":@"builtinSideStore",@"title":@"SideStore",
+        @"uuid":@"builtin",@"bundle":@"builtinSideStore",@"folder":sideStore,
+        @"identity":@"builtin/SideStore",@"builtin":@YES,@"launchable":@YES,@"status":@""}];
     [list sortUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b) {
         NSComparisonResult order=[a[@"title"] localizedStandardCompare:b[@"title"]];
         return order==NSOrderedSame?[a[@"identity"] compare:b[@"identity"]]:order;
@@ -145,7 +158,7 @@ static BOOL Fail(NSError **error, LCOrbitGuestError code, NSString *message) {
     return NO;
 }
 static NSDictionary *LegacyTarget(NSString *path,NSString *uuid) {
-    if(!OrbitGuestPathComponent(path) || !OrbitGuestPathComponent(uuid)) return nil;
+    if(!OrbitGuestPathComponent(path) || !OrbitGuestPathComponent(uuid) || [path isEqualToString:@"builtinSideStore"]) return nil;
     NSDictionary *match=nil;
     for(NSDictionary *item in ScanInstalledApps(nil)) {
         if(![item[@"path"] isEqualToString:path] || ![item[@"uuid"] isEqualToString:uuid]) continue;
@@ -208,6 +221,7 @@ NSString *const LCOrbitGuestErrorDomain=@"LCOrbitGuestErrorDomain";
     NSString *uuid=String([LCOrbitHost guestInfo][@"LCDataUUID"]);
     return uuid.length && [uuid isEqualToString:app[@"uuid"]];
 }
++ (BOOL)isBuiltInSideStoreAvailable { return SideStoreFramework().length>0; }
 + (BOOL)isEligibleGuestPath:(NSString *)path uuid:(NSString *)uuid { return LegacyTarget(path,uuid)!=nil; }
 + (BOOL)launchGuest:(NSDictionary *)app error:(NSError **)error {
     if(![app isKindOfClass:NSDictionary.class] || !OrbitGuestPathComponent(String(app[@"path"])) ||
@@ -239,5 +253,17 @@ NSString *const LCOrbitGuestErrorDomain=@"LCOrbitGuestErrorDomain";
     BOOL accepted=((BOOL(*)(id,SEL,NSUInteger))objc_msgSend)(utils,home,0);
     if(!accepted) [host removeObjectForKey:@"selected"];
     return accepted?YES:Fail(error,LCOrbitGuestErrorRejected,@"LC 未能接受返回首页请求。");
+}
++ (BOOL)launchBuiltInSideStoreWithError:(NSError **)error {
+    if(![self isBuiltInSideStoreAvailable]) return Fail(error,LCOrbitGuestErrorSideStoreMissing,@"当前 LC+SS 没有可用的内置 SideStore。");
+    Class utils=NSClassFromString(@"LCSharedUtils");
+    SEL launch=NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
+    if(![utils respondsToSelector:launch]) return Fail(error,LCOrbitGuestErrorMissingAPI,@"当前 LC 缺少内置应用启动接口。");
+    NSUserDefaults *host=[LCOrbitHost hostDefaults];
+    [host setBool:NO forKey:@"LCOpenSideStore"];[host setObject:@"builtinSideStore" forKey:@"selected"];
+    [host removeObjectForKey:@"selectedContainer"];[host removeObjectForKey:@"launchAppUrlScheme"];
+    BOOL accepted=((BOOL(*)(id,SEL,NSUInteger))objc_msgSend)(utils,launch,0);
+    if(!accepted) { [host removeObjectForKey:@"selected"];return Fail(error,LCOrbitGuestErrorRejected,@"LC 没有接受 SideStore 启动请求。"); }
+    return YES;
 }
 @end

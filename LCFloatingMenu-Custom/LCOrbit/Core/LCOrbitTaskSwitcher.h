@@ -18,13 +18,7 @@ typedef UIView * _Nullable (^LCOrbitTaskDockIconProvider)(NSDictionary *app,CGFl
           iconProvider:(nullable LCOrbitTaskDockIconProvider)provider
          launchHandler:(void (^ _Nullable)(NSDictionary *app))handler
                  error:(NSError * _Nullable * _Nullable)error;
-+ (BOOL)isPresenting;
-// Shared lock state (same persisted identity set the deck uses), so the
-// side bar long-press menu and the card deck never disagree.
-+ (BOOL)isTaskLocked:(NSDictionary *)task;
-+ (void)setTaskLocked:(BOOL)locked forTask:(NSDictionary *)task;
 + (void)dismiss;
-+ (void)dismissForActivatingWindow:(id)window;
 + (void)dismissAnimated;
 + (void)dismissAnimatedWithHome;
 + (nullable NSUUID *)dockLaunchTokenForApp:(NSDictionary *)app;

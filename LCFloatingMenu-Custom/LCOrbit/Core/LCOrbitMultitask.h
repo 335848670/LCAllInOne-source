@@ -37,18 +37,6 @@ FOUNDATION_EXPORT NSString *const LCOrbitMultitaskConfigurationChangedNotificati
 + (BOOL)setAutomaticPiPEnabled:(BOOL)enabled forGuest:(NSDictionary *)guest error:(NSError * _Nullable * _Nullable)error;
 + (nullable NSDictionary *)activeGuestForAutomaticPiP;
 + (void)showHome;
-// Video-only media handling on leaving a guest: the host backgrounds
-// the guest scene and signals the guest process, which pauses only
-// AVPlayer items with a video track (music never touched) and resumes
-// only what it auto-paused. Window/bundle may be nil in classic mode.
-// startGuestVideoAutoPause runs in guest processes only.
-+ (void)startGuestVideoAutoPause;
-+ (void)pauseVideoMediaForReturnHomeFromWindow:(nullable id)window bundle:(nullable NSString *)bundle;
-+ (void)resumeAutoPausedVideoMediaForWindow:(nullable id)window;
-// Selection prewarm: grant foreground/playback permission the moment
-// a card is tapped, before the expand animation finishes, so the
-// guest is already loading/playing when it lands fullscreen.
-+ (void)prewarmTaskHandle:(NSDictionary *)handle;
 + (BOOL)closeCurrentGuest;
 // Exact target close: no fallback to the foreground task or a namesake app.
 + (BOOL)isRunningGuest:(NSDictionary *)guest;
@@ -66,9 +54,6 @@ FOUNDATION_EXPORT NSString *const LCOrbitMultitaskConfigurationChangedNotificati
 @interface LCOrbitMultitask (Presentation)
 + (BOOL)installHooksWithError:(NSError * _Nullable * _Nullable)error;
 + (void)refreshPresentation;
-// Arbitration: background a music guest's scene despite audio
-// protection while a foreground guest plays video.
-+ (void)orbit_backgroundAudioGuestWindow:(id)window;
 // Legacy switch API: YES = v5 physical avoidance; NO = v6 Guest-owned top inset.
 + (BOOL)usesAppTopInsetForBundle:(NSString *)bundle;
 + (void)setUsesAppTopInset:(BOOL)enabled forBundle:(NSString *)bundle;

@@ -8,7 +8,6 @@
 
 static NSError *StorageError;
 static NSMutableDictionary<NSString *,NSDictionary *> *LastGood;
-static NSMutableDictionary<NSString *,NSString *> *LastGoodStamps;
 static const NSUInteger MaximumConfigSize=1048576;
 static NSString *const ReadSnapshotsKey=@"LCOrbitStorage.readSnapshots";
 @interface LCOrbitReadSnapshot : NSObject
@@ -73,20 +72,6 @@ static NSDictionary *LegacyValues(void) {
 }
 static NSString *ConfigPath(NSString *root) { return [root stringByAppendingPathComponent:@"config.json"]; }
 static NSString *BackupPath(NSString *root) { return [root stringByAppendingPathComponent:@"config.last-good.json"]; }
-static NSString *ConfigStamp(NSString *root) {
-    if(!root.length) return nil;
-    struct stat info;
-    if(lstat(ConfigPath(root).fileSystemRepresentation,&info)!=0 || !S_ISREG(info.st_mode)) return nil;
-    return [NSString stringWithFormat:@"%lld:%lld:%lld:%lld:%ld",
-        (long long)info.st_dev,(long long)info.st_ino,(long long)info.st_size,
-        (long long)info.st_mtimespec.tv_sec,(long)info.st_mtimespec.tv_nsec];
-}
-static void RememberStamp(NSString *root) {
-    if(!root.length) return;
-    if(!LastGoodStamps) LastGoodStamps=[NSMutableDictionary dictionary];
-    NSString *stamp=ConfigStamp(root);
-    if(stamp) LastGoodStamps[root]=stamp; else [LastGoodStamps removeObjectForKey:root];
-}
 static NSDictionary *ReadDocument(NSString *file,NSError **error) {
     struct stat info;
     if(lstat(file.fileSystemRepresentation,&info)!=0 || !S_ISREG(info.st_mode) || info.st_size<0 || (unsigned long long)info.st_size>MaximumConfigSize) {
@@ -156,7 +141,6 @@ static NSDictionary *Load(NSString *root,BOOL *valid,NSError **error) {
     }
     if(*valid) {
         LastGood[root]=[values copy];
-        RememberStamp(root);
         NSDictionary *backup=ReadDocument(BackupPath(root),nil);
         if(![backup isEqual:values]) WriteDocument(BackupPath(root),values,nil);
         return values;
@@ -180,19 +164,6 @@ static NSDictionary *ReadValues(void) {
     NSString *root=[LCOrbitStorage rootPath];
     for(LCOrbitReadSnapshot *snapshot in ReadSnapshots().reverseObjectEnumerator)
         if(SameRoot(snapshot.root,root)) return snapshot.values;
-    // Tap paths read several preferences per tap; re-reading, locking and
-    // JSON-parsing config.json for every key made single/double tap feel
-    // slow. Serve the in-process copy while the file stamp is unchanged;
-    // any write (ours or another process's) changes the stamp and the
-    // next read goes back to disk. reloadWithError: still forces disk.
-    if(root.length) {
-        @synchronized(LCOrbitStorage.class) {
-            NSDictionary *cached=LastGood[root];
-            NSString *stamp=ConfigStamp(root);
-            if(cached && stamp && [stamp isEqualToString:LastGoodStamps[root]])
-                return [cached copy];
-        }
-    }
     return ReadValuesFromDisk();
 }
 @implementation LCOrbitPreferences
@@ -223,7 +194,7 @@ static NSDictionary *ReadValues(void) {
             NSMutableDictionary *next=[current mutableCopy];
             if(value) next[key]=value;else [next removeObjectForKey:key];
             if(WriteDocument(ConfigPath(root),next,&error)) {
-                LastGood[root]=[next copy];RememberStamp(root);WriteDocument(BackupPath(root),next,nil);
+                LastGood[root]=[next copy];WriteDocument(BackupPath(root),next,nil);
                 RefreshReadSnapshots(root,next);
             }
         }

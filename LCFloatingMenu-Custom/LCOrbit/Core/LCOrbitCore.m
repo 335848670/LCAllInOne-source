@@ -1,15 +1,16 @@
 #import "LCOrbitCore.h"
 #import "LCOrbitHost.h"
 #import "LCOrbitOverlayManager.h"
+#import "LCOrbitEventBus.h"
 #import "LCOrbitStorage.h"
 #import "LCOrbitGuestUIKitDiagnostics.h"
-#import "LCOrbitMultitask.h"
 #import <objc/message.h>
 
 @implementation LCOrbitContext
 - (instancetype)init {
     if((self=[super init])) {
         _overlays=[LCOrbitOverlayManager new];
+        _events=[LCOrbitEventBus new];
     }
     return self;
 }
@@ -74,6 +75,8 @@
             [_runningModules removeObject:identifier];
             if([module respondsToSelector:@selector(orbitWillStop)]) [module orbitWillStop];
         }
+        [self.context.events publish:@"orbit.module.enabledChanged"
+            payload:@{@"module":identifier,@"enabled":@(enabled)}];
     }
 }
 - (void)notifyModules:(NSString *)event scene:(UIWindowScene *)scene {
@@ -86,6 +89,9 @@
         else if([module respondsToSelector:@selector(orbitDidReceiveLifecycleEvent:)])
             [module orbitDidReceiveLifecycleEvent:event];
     }
+    if([LCOrbitHost guestInfo])
+        [self.context.events publish:@"orbit.guest.lifecycle"
+                            payload:@{@"event":event,@"guestID":[LCOrbitHost guestIdentifier]}];
 }
 - (void)start {
     NSAssert(NSThread.isMainThread,@"Orbit must start on main thread");
@@ -138,18 +144,11 @@ __attribute__((constructor)) static void LCOrbitEntry(void) {
         ((void(*)(id,SEL))objc_msgSend)(diagnostics,start);
     SEL process=NSSelectorFromString(@"isLiveProcess");
     if([NSUserDefaults respondsToSelector:process] &&
-       ((BOOL(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,process)) {
-        // Multitask guest: no core/menu here, but video auto-pause
-        // must hook this process's players before playback starts.
-        [LCOrbitMultitask startGuestVideoAutoPause];
-        return;
-    }
+       ((BOOL(*)(id,SEL))objc_msgSend)(NSUserDefaults.class,process)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         LCOrbitCore *core=[LCOrbitCore sharedCore];
         if([LCOrbitHost isHostUI])
             [LCOrbitGuestUIKitDiagnostics synchronizeUIKitModesToGuests];
-        else
-            [LCOrbitMultitask startGuestVideoAutoPause]; // classic guest
         LCFloatingMenuRegisterWithOrbit(core);
         [core start];
     });
