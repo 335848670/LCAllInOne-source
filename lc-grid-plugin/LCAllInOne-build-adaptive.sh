@@ -72,8 +72,7 @@ echo "--- compile LCSourcesGrid.c"
 echo "--- link"
 OUT_DYLIB=/tmp/LCAllInOne-new.dylib
 "$CLANG" -arch arm64 -isysroot "$SDK" -dynamiclib \
-  -install_name '@rpath/LCAllInOne.dylib' \
-  -rpath '@loader_path' \
+  -install_name 'LCAllInOne.dylib' \
   -dead_strip \
   $OBJS "$OBJ/LCSimpleGrid.o" "$OBJ/LCSourcesGrid.o" \
   -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics \
